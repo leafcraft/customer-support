@@ -20,8 +20,9 @@ It is the concrete "@chain fails closed" (doctrine B4), two layers deep:
   d) two-layer defense — the body short-circuits before writing; the @chain
      `enforce_send_floor` re-checks independently and deletes on a trip.
 
-Connector: COMMS_DISPATCH_WEBHOOK_URL (a comms dispatcher / CPaaS — Slack
-postMessage, your email gateway, Twilio/EmailBison). Inert until set.
+Connector: the n8n workflow behind the vault connection 'comms_dispatch_n8n'
+(a comms dispatcher / CPaaS — Slack postMessage, your email gateway,
+Twilio/EmailBison), picked in the configuration. Inert until wired.
 """
 from __future__ import annotations
 
@@ -96,9 +97,12 @@ def _pick(input_data: dict[str, Any], key: str, default: Any = "") -> Any:
 
 
 def _decision(input_data: dict[str, Any]) -> str:
-    """The human verdict, from wherever the SDK delivered it."""
+    """The human verdict, from wherever the SDK delivered it. Since 2.4.528
+    the seat's reply_reader puts it in `verdict`; `human_message` is then the
+    person's own words."""
     return str(
-        input_data.get("human_message")
+        input_data.get("verdict")
+        or input_data.get("human_message")
         or _pick(input_data, "decision", "")
     ).strip().lower()
 
@@ -124,6 +128,10 @@ def _block_reasons(input_data: dict[str, Any]) -> list[str]:
         reasons.append("qa did not approve")
     if not str(_pick(input_data, "reply_body", "")).strip():
         reasons.append("no reply body to send")
+    # edit_and_send means "send MY text": without it, nothing goes out (the
+    # draft the person meant to correct is never sent in its place).
+    if decision == "edit_and_send" and not str(_pick(input_data, "edited_reply", "")).strip():
+        reasons.append("edit_and_send with no edited text in edited_reply")
     return reasons
 
 
@@ -209,7 +217,7 @@ async def reply_dispatcher_agent(llm_response, input_data, context):
     reply_body = _pick(input_data, "reply_body", "")
     delivery_mode = "batched" if channel in _BATCHED_CHANNELS else "in_thread"
 
-    # Keep the reply context recoverable across the HITL gate / a re-entry.
+    # Keep the reply context recoverable across the human step / a re-entry.
     sid = resolve_session_id(input_data, context or {})
     if reply_body and sid:
         stash_put(sid, {"ticket_id": ticket_id, "channel": channel,
@@ -220,6 +228,10 @@ async def reply_dispatcher_agent(llm_response, input_data, context):
         channel = channel if channel != "web" else recovered.get("channel", channel)
         thread_id = thread_id or recovered.get("channel_thread_id", "")
         reply_body = recovered.get("reply_body", "")
+    # The person's corrected text replaces the draft (the floor blocks an
+    # edit_and_send that carries none).
+    if _decision(input_data) == "edit_and_send":
+        reply_body = str(_pick(input_data, "edited_reply", "")).strip() or reply_body
 
     base = {
         **_DEFAULTS,
@@ -283,5 +295,5 @@ async def reply_dispatcher_agent(llm_response, input_data, context):
         "send_status": "recorded",
         "artifact_path": artifact_path,
         "dispatch_reason": f"recorded to dev outbox ({delivery_mode}); "
-                           f"wire COMMS_DISPATCH_WEBHOOK_URL to send live",
+                           f"wire the comms_dispatch_n8n vault connection to send live",
     }
